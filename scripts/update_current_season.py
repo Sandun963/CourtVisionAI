@@ -100,6 +100,12 @@ STANDINGS_COMPARISON_FILE = (
     / "standings_comparison.csv"
 )
 
+SCHEDULE_DIR = RAW_DIR / "schedule"
+FULL_SCHEDULE_FILE = SCHEDULE_DIR / f"full_schedule_{SEASON}.csv"
+UPCOMING_FILE = SCHEDULE_DIR / f"upcoming_games_{SEASON}.csv"
+UPCOMING_WINDOW_FILE = SCHEDULE_DIR / "upcoming_next_14_days.csv"
+SCHEDULE_METADATA_FILE = SCHEDULE_DIR / "collection_metadata.csv"
+
 # Allow partial quarter coverage.
 # Missing quarters will be reported.
 
@@ -134,6 +140,10 @@ PIPELINE_STEPS = [
     {
         "name": "Team standings collection",
         "script": "collect_current_standings.py"
+    },
+    {
+        "name": "Upcoming schedule collection",
+        "script": "collect_upcoming_schedule.py"
     }
 
 ]
@@ -595,7 +605,10 @@ def run_script(step, run_id):
             ],
 
         "collect_current_standings.py":
-            ["CURRENT STANDINGS COLLECTION COMPLETED"]
+            ["CURRENT STANDINGS COLLECTION COMPLETED"],
+
+        "collect_upcoming_schedule.py":
+            ["UPCOMING SCHEDULE COLLECTION COMPLETED"]
 
     }
 
@@ -895,6 +908,99 @@ def select_quarter_dataset(teams):
 # ==========================================
 # FINAL CROSS-DATASET VALIDATION
 # ==========================================
+
+def validate_schedule_datasets(teams):
+    """Validate schedule outputs against the refreshed completed games."""
+    full = read_csv(FULL_SCHEDULE_FILE)
+    metadata = read_csv(SCHEDULE_METADATA_FILE)
+    if len(metadata) != 1:
+        raise ValueError("Invalid schedule metadata")
+    meta = metadata.iloc[0]
+    cutoff = pd.to_datetime(meta["COLLECTED_AT_UTC"], utc=True)
+    if pd.isna(cutoff) or cutoff > pd.Timestamp.now(tz="UTC"):
+        raise ValueError("Invalid schedule collection timestamp")
+    if meta["SEASON"] != SEASON or meta["VALIDATION_STATUS"] != "PASSED":
+        raise ValueError("Schedule metadata validation failed")
+    if int(meta["PREDICTION_WINDOW_DAYS"]) != 14:
+        raise ValueError("Unexpected schedule prediction window")
+
+    # Empty future datasets are valid at the end of a season.
+    upcoming = pd.read_csv(UPCOMING_FILE, dtype={"GAME_ID": str})
+    window = pd.read_csv(UPCOMING_WINDOW_FILE, dtype={"GAME_ID": str})
+    required = ["GAME_ID", "GAME_STATUS", "SEASON", "SEASON_TYPE",
+                "GAME_DATETIME_UTC", "HOME_TEAM_ID", "AWAY_TEAM_ID"]
+    completed_ids = set(teams["GAME_ID"])
+    team_ids = set(teams["TEAM_ID"])
+    for frame, name in [(full, "Full schedule"), (upcoming, "Upcoming"),
+                        (window, "14-day window")]:
+        if not set(required).issubset(frame.columns):
+            raise ValueError(f"Missing columns: {name}")
+        validate_unique(frame, ["GAME_ID"], name)
+        if not frame["GAME_ID"].str.fullmatch(r"\d{10}").all():
+            raise ValueError(f"Invalid game IDs: {name}")
+        if not frame["SEASON"].eq(SEASON).all():
+            raise ValueError(f"Invalid season: {name}")
+
+    finals = full[full["SEASON_TYPE"].eq("Regular Season") &
+                  full["GAME_STATUS"].eq(3)]
+    if set(finals["GAME_ID"]) != completed_ids:
+        raise ValueError("Completed schedule coverage mismatch")
+    pairs = pd.concat([
+        finals[["GAME_ID", "HOME_TEAM_ID"]].rename(columns={"HOME_TEAM_ID": "TEAM_ID"}),
+        finals[["GAME_ID", "AWAY_TEAM_ID"]].rename(columns={"AWAY_TEAM_ID": "TEAM_ID"})
+    ], ignore_index=True)
+    if get_keys(pairs, ["GAME_ID", "TEAM_ID"]) != get_keys(teams, ["GAME_ID", "TEAM_ID"]):
+        raise ValueError("Completed schedule team mismatch")
+
+    for frame, name in [(upcoming, "Upcoming"), (window, "14-day window")]:
+        dates = pd.to_datetime(frame["GAME_DATETIME_UTC"], utc=True, errors="raise")
+        if dates.isna().any() or not dates.gt(cutoff).all():
+            raise ValueError(f"Invalid future game time: {name}")
+        if not frame["GAME_STATUS"].eq(1).all() or not frame["SEASON_TYPE"].eq("Regular Season").all():
+            raise ValueError(f"Invalid game status/type: {name}")
+        if completed_ids.intersection(frame["GAME_ID"]):
+            raise ValueError(f"Completed games in {name}")
+        if not frame["HOME_TEAM_ID"].isin(team_ids).all() or not frame["AWAY_TEAM_ID"].isin(team_ids).all():
+            raise ValueError(f"Unknown team: {name}")
+        if frame["HOME_TEAM_ID"].eq(frame["AWAY_TEAM_ID"]).any():
+            raise ValueError(f"Identical teams: {name}")
+        for side in ["HOME", "AWAY"]:
+            rest = pd.to_numeric(frame[f"{side}_REST_DAYS"], errors="raise")
+            b2b = pd.to_numeric(frame[f"{side}_B2B"], errors="raise")
+            if rest.dropna().lt(0).any() or not b2b.dropna().isin([0, 1]).all():
+                raise ValueError(f"Invalid rest/B2B: {name}")
+            if not rest.isna().eq(b2b.isna()).all() or not b2b[rest.notna()].eq(rest[rest.notna()].eq(0).astype(int)).all():
+                raise ValueError(f"Inconsistent rest/B2B: {name}")
+            w7 = pd.to_numeric(frame[f"{side}_GAMES_LAST7"], errors="raise")
+            w14 = pd.to_numeric(frame[f"{side}_GAMES_LAST14"], errors="raise")
+            if w7.isna().any() or w14.isna().any() or w7.lt(0).any() or w14.lt(w7).any():
+                raise ValueError(f"Invalid workload: {name}")
+        expected = frame["HOME_REST_DAYS"] - frame["AWAY_REST_DAYS"]
+        actual = frame["REST_ADVANTAGE"]
+        if not (actual.eq(expected) | (actual.isna() & expected.isna())).all():
+            raise ValueError(f"Rest advantage mismatch: {name}")
+
+    keys = ["GAME_ID", "HOME_TEAM_ID", "AWAY_TEAM_ID", "GAME_STATUS", "GAME_DATETIME_UTC"]
+    if not get_keys(upcoming, keys).issubset(get_keys(full, keys)):
+        raise ValueError("Upcoming games do not match full schedule")
+    dates = pd.to_datetime(upcoming["GAME_DATETIME_UTC"], utc=True)
+    expected_window = upcoming[dates.le(cutoff + pd.Timedelta(days=14))]
+    pd.testing.assert_frame_equal(
+        window.sort_values("GAME_ID").reset_index(drop=True),
+        expected_window.sort_values("GAME_ID").reset_index(drop=True),
+        check_dtype=False
+    )
+    counts = {"FULL_SCHEDULE_RECORDS": len(full),
+              "UPCOMING_GAMES": len(upcoming),
+              "UPCOMING_WINDOW_GAMES": len(window)}
+    for key, count in counts.items():
+        if int(meta[key]) != count:
+            raise ValueError(f"Schedule metadata count mismatch: {key}")
+    if int(meta["COMPLETED_LOCAL_GAMES"]) != len(completed_ids):
+        raise ValueError("Schedule metadata completed game mismatch")
+    logger.info("UPCOMING SCHEDULE CROSS-DATASET VALIDATION PASSED")
+    return {**counts, "SCHEDULE_VALIDATION_STATUS": "PASSED"}
+
 
 def validate_datasets():
 
@@ -1345,7 +1451,11 @@ def validate_datasets():
     # Summary
     # --------------------------------------
 
+    schedule_summary = validate_schedule_datasets(teams)
+
     summary = {
+
+        **schedule_summary,
 
         "SEASON": SEASON,
 
@@ -1456,6 +1566,10 @@ def append_history(report):
                 "STANDINGS_MISMATCHING_TEAMS"
             )
         ),
+
+        "UPCOMING_GAMES": report.get("UPCOMING_GAMES"),
+        "UPCOMING_WINDOW_GAMES": report.get("UPCOMING_WINDOW_GAMES"),
+        "SCHEDULE_VALIDATION_STATUS": report.get("SCHEDULE_VALIDATION_STATUS"),
 
         "ELAPSED_SECONDS": report[
             "ELAPSED_SECONDS"
@@ -1801,6 +1915,11 @@ def main():
             "STANDINGS_MATCHING_TEAMS",
 
             "STANDINGS_MISMATCHING_TEAMS",
+
+            "FULL_SCHEDULE_RECORDS",
+            "UPCOMING_GAMES",
+            "UPCOMING_WINDOW_GAMES",
+            "SCHEDULE_VALIDATION_STATUS",
 
             "LATEST_GAME_DATE",
 
